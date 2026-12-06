@@ -14,8 +14,8 @@ $OutputEncoding = [System.Text.Encoding]::UTF8
 $BaseDir    = 'C:\OpsCheck'
 $ConfigPath = Join-Path $BaseDir 'config.dpapi'
 $LogPath    = Join-Path $BaseDir 'poc_health_report.log'
-$ScriptVersion = 'virgo-health-v5-deviceid-smart-1.5.1'
-$ReleaseRevision = 20261119
+$ScriptVersion = 'virgo-health-v5-deviceid-smart-1.5.2'
+$ReleaseRevision = 20261206
 
 function Get-NowText {
     return (Get-Date).ToString('yyyy/MM/dd HH:mm:ss')
@@ -447,7 +447,9 @@ function Get-DiskHealthInfo {
 function Get-RecentFileDate {
     param(
         [Parameter(Mandatory = $true)][string[]]$RootPaths,
-        [Parameter(Mandatory = $true)][string[]]$Patterns
+        [Parameter(Mandatory = $true)][string[]]$Patterns,
+        [datetime]$ReferenceUtc = (Get-Date).ToUniversalTime(),
+        [ref]$FutureFound
     )
 
     $latest = $null
@@ -459,8 +461,12 @@ function Get-RecentFileDate {
             try {
                 $files = Get-ChildItem -Path $root -Filter $pattern -File -Recurse -ErrorAction SilentlyContinue
                 foreach ($f in $files) {
-                    if ($null -eq $latest -or $f.LastWriteTime -gt $latest) {
-                        $latest = $f.LastWriteTime
+                    if ($f.LastWriteTimeUtc -gt $ReferenceUtc) {
+                        if ($null -ne $FutureFound) { $FutureFound.Value = $true }
+                        continue
+                    }
+                    if ($null -eq $latest -or $f.LastWriteTimeUtc -gt $latest) {
+                        $latest = $f.LastWriteTimeUtc
                     }
                 }
             } catch {}
@@ -506,9 +512,9 @@ function Test-IsBlacklistedDiskStatus {
 
 function Get-LatestBackupCandidate {
     param(
-        [AllowNull()][AllowEmptyString()][string]$ReflectLatest,
+        [AllowNull()][AllowEmptyString()][object]$ReflectLatest,
         [Parameter(Mandatory = $true)][bool]$ReflectInstalled,
-        [AllowNull()][AllowEmptyString()][string]$HasleoLatest,
+        [AllowNull()][AllowEmptyString()][object]$HasleoLatest,
         [Parameter(Mandatory = $true)][bool]$HasleoInstalled
     )
 
@@ -518,7 +524,7 @@ function Get-LatestBackupCandidate {
         try {
             $candidates += [PSCustomObject]@{
                 Source = 'Reflect'
-                Date   = [datetime]::Parse($ReflectLatest)
+                Date   = [datetime]$ReflectLatest
                 Raw    = $ReflectLatest
             }
         }
@@ -530,7 +536,7 @@ function Get-LatestBackupCandidate {
         try {
             $candidates += [PSCustomObject]@{
                 Source = 'Hasleo'
-                Date   = [datetime]::Parse($HasleoLatest)
+                Date   = [datetime]$HasleoLatest
                 Raw    = $HasleoLatest
             }
         }
@@ -563,8 +569,14 @@ function Get-BackupInfo {
         BackupLatestTime   = ''
         BackupOverallStale = $false
         BackupOverallOk    = $false
+        BackupFutureOnly   = $false
     }
 
+    $referenceUtc = (Get-Date).ToUniversalTime()
+    $reflectFuture = $false
+    $hasleoFuture = $false
+    $latestMacriumImage = $null
+    $latestHasleo = $null
     $rootCandidates = @()
     foreach ($v in $Volumes) {
         $drive = [string]$v.driveLetter
@@ -587,14 +599,14 @@ function Get-BackupInfo {
         'C:\Backup'
     ) + $rootCandidates
 
-    $latestMacriumImage = Get-RecentFileDate -RootPaths $macriumRoots -Patterns @('*.mrimg', '*.mrbak')
+    $latestMacriumImage = Get-RecentFileDate -RootPaths $macriumRoots -Patterns @('*.mrimg', '*.mrbak') -ReferenceUtc $referenceUtc -FutureFound ([ref]$reflectFuture)
     if ($latestMacriumImage) {
-        $result.MacriumLatestLog = ([datetime]$latestMacriumImage).ToString('yyyy/MM/dd HH:mm:ss')
-        $result.ReflectImageStale = ((New-TimeSpan -Start ([datetime]$latestMacriumImage) -End (Get-Date)).TotalDays -gt 14)
+        $result.MacriumLatestLog = ([datetime]$latestMacriumImage).ToLocalTime().ToString('yyyy/MM/dd HH:mm:ss')
+        $result.ReflectImageStale = ((New-TimeSpan -Start ([datetime]$latestMacriumImage) -End $referenceUtc).TotalDays -gt 14)
     }
     elseif ($result.MacriumInstalled) {
         $result.MacriumLatestLog = ''
-        $result.ReflectImageStale = $true
+        $result.ReflectImageStale = $false
     }
 
     if ($result.HasleoInstalled) {
@@ -605,14 +617,14 @@ function Get-BackupInfo {
             'C:\Backup'
         ) + $rootCandidates
 
-        $latestHasleo = Get-RecentFileDate -RootPaths $hasleoRoots -Patterns @('*.dbi', '*.hbi', '*.adi', '*.pbd')
+        $latestHasleo = Get-RecentFileDate -RootPaths $hasleoRoots -Patterns @('*.dbi', '*.hbi', '*.adi', '*.pbd') -ReferenceUtc $referenceUtc -FutureFound ([ref]$hasleoFuture)
         if ($latestHasleo) {
-            $result.HasleoLatestImage = ([datetime]$latestHasleo).ToString('yyyy/MM/dd HH:mm:ss')
-            $result.HasleoImageStale = ((New-TimeSpan -Start ([datetime]$latestHasleo) -End (Get-Date)).TotalDays -gt 14)
+            $result.HasleoLatestImage = ([datetime]$latestHasleo).ToLocalTime().ToString('yyyy/MM/dd HH:mm:ss')
+            $result.HasleoImageStale = ((New-TimeSpan -Start ([datetime]$latestHasleo) -End $referenceUtc).TotalDays -gt 14)
         }
         else {
             $result.HasleoLatestImage = ''
-            $result.HasleoImageStale = $true
+            $result.HasleoImageStale = $false
         }
     }
     else {
@@ -621,22 +633,23 @@ function Get-BackupInfo {
     }
 
     $latestCandidate = Get-LatestBackupCandidate `
-        -ReflectLatest $result.MacriumLatestLog `
+        -ReflectLatest $latestMacriumImage `
         -ReflectInstalled $result.MacriumInstalled `
-        -HasleoLatest $result.HasleoLatestImage `
+        -HasleoLatest $latestHasleo `
         -HasleoInstalled $result.HasleoInstalled
 
     if ($latestCandidate) {
         $result.BackupLatestSource = [string]$latestCandidate.Source
-        $result.BackupLatestTime   = [string]$latestCandidate.Raw
-        $result.BackupOverallStale = ((New-TimeSpan -Start ([datetime]$latestCandidate.Date) -End (Get-Date)).TotalDays -gt 14)
+        $result.BackupLatestTime   = ([datetime]$latestCandidate.Date).ToLocalTime().ToString('yyyy/MM/dd HH:mm:ss')
+        $result.BackupOverallStale = ((New-TimeSpan -Start ([datetime]$latestCandidate.Date) -End $referenceUtc).TotalDays -gt 14)
         $result.BackupOverallOk    = (-not $result.BackupOverallStale)
     }
     else {
         $result.BackupLatestSource = ''
         $result.BackupLatestTime   = ''
-        $result.BackupOverallStale = $true
+        $result.BackupOverallStale = $false
         $result.BackupOverallOk    = $false
+        $result.BackupFutureOnly = (($result.MacriumInstalled -and $reflectFuture) -or ($result.HasleoInstalled -and $hasleoFuture))
     }
 
     $targetDrives = New-Object System.Collections.Generic.List[string]
@@ -753,14 +766,29 @@ function Get-HealthStatusAndAlerts {
     }
 
     if (-not [bool]$Backup.BackupOverallOk) {
-        if ([string]$Backup.BackupLatestSource -eq 'Hasleo') {
+        if ((Get-OptionalPropertyValue -Object $Backup -Names @('BackupFutureOnly') -Default $false) -eq $true) {
+            $alerts.Add('Backup image date is in the future')
+        }
+        elseif ([string]$Backup.BackupLatestSource -eq 'Hasleo') {
             $alerts.Add('Hasleo backup stale')
         }
         elseif ([string]$Backup.BackupLatestSource -eq 'Reflect') {
             $alerts.Add('Reflect backup stale')
         }
         else {
-            $alerts.Add('Reflect backup stale')
+            # A missing timestamp is unknown freshness, never proof of an old image.
+            if ($Backup.MacriumInstalled -and $Backup.HasleoInstalled) {
+                $alerts.Add('Reflect/Hasleo backup image not detected')
+            }
+            elseif ($Backup.MacriumInstalled) {
+                $alerts.Add('Reflect backup image not detected')
+            }
+            elseif ($Backup.HasleoInstalled) {
+                $alerts.Add('Hasleo backup image not detected')
+            }
+            else {
+                $alerts.Add('Backup image not detected')
+            }
         }
     }
 
